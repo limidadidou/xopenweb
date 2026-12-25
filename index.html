@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C# 5.0 / CLR .exe Reader (HTML)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121926;
+      --panel2: #0e1420;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #8da0bd;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto 1fr; background: var(--bg); color: var(--text); }
+    header {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    button, label.btn, input[type="search"] {
+      background: #1c273b; color: var(--text); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 6px; font-size: 12px;
+    }
+    button, label.btn { cursor: pointer; }
+    button:hover, label.btn:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    input[type="file"] { display: none; }
+    input[type="search"] { min-width: 200px; outline: none; }
+    .status { margin-left: auto; font-size: 12px; color: var(--muted); }
+    main { display: grid; grid-template-columns: 340px 1fr; min-height: 0; }
+    aside {
+      background: var(--panel2); border-right: 1px solid var(--border);
+      overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .tab-btn {
+      width: 100%; text-align: left; background: var(--panel);
+      border: 1px solid var(--border); padding: 8px 10px; border-radius: 6px;
+      color: var(--text); font-size: 12px; cursor: pointer;
+    }
+    .tab-btn.active { border-color: var(--accent); background: #17253d; }
+    .kv {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+      padding: 8px; font-size: 11px; display: grid; gap: 4px;
+    }
+    .kv div { display: flex; justify-content: space-between; gap: 8px; }
+    .kv span:first-child { color: var(--muted); }
+    section.view { display: grid; grid-template-rows: auto 1fr; min-height: 0; }
+    .bar {
+      padding: 7px 12px; font-size: 12px; color: var(--muted);
+      background: var(--panel2); border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .content { padding: 12px; overflow: auto; font-size: 12px; line-height: 1.45; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
+    th { color: var(--muted); position: sticky; top: 0; background: var(--panel); }
+    pre {
+      margin: 0; padding: 10px; background: #080c13; border: 1px solid var(--border);
+      border-radius: 6px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    }
+    .err { color: var(--err); }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .pill { display: inline-block; padding: 1px 6px; border-radius: 4px; background: #1c273b; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <header>
+    <label class="btn primary">Abrir .exe (C# 5.0 / CLR)<input id="fileInput" type="file" accept=".exe,.dll" /></label>
+    <button id="exportBtn">Exportar JSON</button>
+    <input id="searchInput" type="search" placeholder="Filtrar tipos, métodos, strings..." />
+    <span id="status" class="status">Nenhum ficheiro carregado</span>
+  </header>
+
+  <main>
+    <aside>
+      <button class="tab-btn active" data-tab="summary">Resumo PE &amp; CLR</button>
+      <button class="tab-btn" data-tab="types">TypeDef (Classes/Structs)</button>
+      <button class="tab-btn" data-tab="methods">MethodDef &amp; IL Disasm</button>
+      <button class="tab-btn" data-tab="refs">AssemblyRef &amp; ModuleRef</button>
+      <button class="tab-btn" data-tab="strings">Strings (#Strings &amp; #US)</button>
+      <button class="tab-btn" data-tab="tables">Tabelas Metadata (#~)</button>
+	  <button class="tab-btn"><a href="https://limidadidou.github.io/xopenweb/exec.html">Executar</a></button>
+      <div class="kv" id="metaBox">
+        <div><span>Estado</span><span>A aguardar .exe</span></div>
+      </div>
+    </aside>
+
+    <section class="view">
+      <div class="bar">
+        <span id="viewTitle">Resumo PE &amp; CLR</span>
+        <span id="viewStats">-</span>
+      </div>
+      <div class="content" id="viewBody">
+        <pre>Carregue um executável .NET / C# 5.0 (CLR v4.0.30319 / .NET Framework 4.5) para inspecionar cabeçalhos, metadados, streams e instruções IL.</pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+  (() => {
+    const TABLE_NAMES = [
+      "Module","TypeRef","TypeDef","FieldPtr","Field","MethodPtr","MethodDef",
+      "ParamPtr","Param","InterfaceImpl","MemberRef","Constant","CustomAttribute",
+      "FieldMarshal","DeclSecurity","ClassLayout","FieldLayout","StandAloneSig",
+      "EventMap","EventPtr","Event","PropertyMap","PropertyPtr","Property",
+      "MethodSemantics","MethodImpl","ModuleRef","TypeSpec","ImplMap","FieldRVA",
+      "ENCLog","ENCMap","Assembly","AssemblyProcessor","AssemblyOS","AssemblyRef",
+      "AssemblyRefProcessor","AssemblyRefOS","File","ExportedType","ManifestResource",
+      "NestedClass","GenericParam","MethodSpec","GenericParamConstraint"
+    ];
+
+    const IL_1BYTE = {
+      0x00: "nop", 0x01: "break", 0x02: "ldarg.0", 0x03: "ldarg.1", 0x04: "ldarg.2", 0x05: "ldarg.3",
+      0x06: "ldloc.0", 0x07: "ldloc.1", 0x08: "ldloc.2", 0x09: "ldloc.3",
+      0x0A: "stloc.0", 0x0B: "stloc.1", 0x0C: "stloc.2", 0x0D: "stloc.3",
+      0x14: "ldnull", 0x15: "ldc.i4.m1", 0x16: "ldc.i4.0", 0x17: "ldc.i4.1", 0x18: "ldc.i4.2",
+      0x19: "ldc.i4.3", 0x1A: "ldc.i4.4", 0x1B: "ldc.i4.5", 0x1C: "ldc.i4.6", 0x1D: "ldc.i4.7", 0x1E: "ldc.i4.8",
+      0x25: "dup", 0x26: "pop", 0x28: "call", 0x2A: "ret", 0x6F: "callvirt", 0x72: "ldstr",
+      0x73: "newobj", 0x58: "add", 0x59: "sub", 0x5A: "mul", 0x5B: "div"
+    };
+
+    let currentReport = null;
+    let activeTab = "summary";
+    let filterText = "";
+
+    const viewTitle = document.getElementById("viewTitle");
+    const viewStats = document.getElementById("viewStats");
+    const viewBody = document.getElementById("viewBody");
+    const metaBox = document.getElementById("metaBox");
+    const statusEl = document.getElementById("status");
+    const searchInput = document.getElementById("searchInput");
+
+    function u16(dv, off) { return dv.getUint16(off, true); }
+    function u32(dv, off) { return dv.getUint32(off, true); }
+    function ascii(bytes, off, len) {
+      let s = "";
+      for (let i = 0; i < len && off + i < bytes.length; i++) {
+        const b = bytes[off + i];
+        if (!b) break;
+        s += String.fromCharCode(b);
+      }
+      return s;
+    }
+    function readCString(bytes, off) {
+      if (off < 0 || off >= bytes.length) return "";
+      let end = off;
+      while (end < bytes.length && bytes[end] !== 0) end++;
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(off, end));
+    }
+    function readCompressedUInt(bytes, off) {
+      const b0 = bytes[off];
+      if ((b0 & 0x80) === 0) return { val: b0, size: 1 };
+      if ((b0 & 0xC0) === 0x80) return { val: ((b0 & 0x3F) << 8) | bytes[off + 1], size: 2 };
+      return {
+        val: ((b0 & 0x1F) << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3],
+        size: 4
+      };
+    }
+    function rvaToOffset(rva, sections) {
+      if (!rva) return -1;
+      for (const s of sections) {
+        const span = Math.max(s.virtualSize, s.rawSize);
+        if (rva >= s.virtualAddress && rva < s.virtualAddress + span) {
+          return s.pointerToRawData + (rva - s.virtualAddress);
+        }
+      }
+      return -1;
+    }
+
+    function parseDotNetExe(bytes) {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (u16(dv, 0) !== 0x5A4D) throw new Error("Assinatura DOS MZ inválida.");
+      const peOff = u32(dv, 0x3C);
+      if (u32(dv, peOff) !== 0x00004550) throw new Error("Assinatura PE inválida.");
+
+      const machine = u16(dv, peOff + 4);
+      const numSections = u16(dv, peOff + 6);
+      const optSize = u16(dv, peOff + 20);
+      const optOff = peOff + 24;
+      const magic = u16(dv, optOff);
+      const isPE32Plus = magic === 0x020B;
+      if (magic !== 0x010B && !isPE32Plus) throw new Error("OptionalHeader PE desconhecido: 0x" + magic.toString(16));
+
+      const entryRVA = u32(dv, optOff + 16);
+      const imageBase = isPE32Plus ? Number(dv.getBigUint64(optOff + 24, true)) : u32(dv, optOff + 28);
+      const dataDirOff = optOff + (isPE32Plus ? 112 : 96);
+      const clrRVA = u32(dv, dataDirOff + 14 * 8);
+      const clrSize = u32(dv, dataDirOff + 14 * 8 + 4);
+
+      const secOff = optOff + optSize;
+      const sections = [];
+      for (let i = 0; i < numSections; i++) {
+        const o = secOff + i * 40;
+        sections.push({
+          name: ascii(bytes, o, 8),
+          virtualSize: u32(dv, o + 8),
+          virtualAddress: u32(dv, o + 12),
+          rawSize: u32(dv, o + 16),
+          pointerToRawData: u32(dv, o + 20)
+        });
+      }
+
+      if (!clrRVA) throw new Error("Não é um executável CLR/.NET (DataDirectory[14] vazio).");
+      const clrOff = rvaToOffset(clrRVA, sections);
+      if (clrOff < 0) throw new Error("Falha ao mapear CLR Header para offset do ficheiro.");
+
+      const clr = {
+        cb: u32(dv, clrOff),
+        majorRuntimeVersion: u16(dv, clrOff + 4),
+        minorRuntimeVersion: u16(dv, clrOff + 6),
+        metaRVA: u32(dv, clrOff + 8),
+        metaSize: u32(dv, clrOff + 12),
+        flags: u32(dv, clrOff + 16),
+        entryPointToken: u32(dv, clrOff + 20)
+      };
+
+      const metaOff = rvaToOffset(clr.metaRVA, sections);
+      if (metaOff < 0 || u32(dv, metaOff) !== 0x424A5342) {
+        throw new Error("Assinatura Metadata BSJB inválida.");
+      }
+
+      const verLen = u32(dv, metaOff + 12);
+      const versionString = ascii(bytes, metaOff + 16, verLen);
+      let cursor = metaOff + 16 + verLen;
+      cursor = (cursor + 3) & ~3;
+
+      const flags = u16(dv, cursor);
+      const streamCount = u16(dv, cursor + 2);
+      cursor += 4;
+
+      const streams = {};
+      for (let i = 0; i < streamCount; i++) {
+        const offset = u32(dv, cursor);
+        const size = u32(dv, cursor + 4);
+        cursor += 8;
+        const name = readCString(bytes, cursor);
+        cursor += name.length + 1;
+        cursor = (cursor + 3) & ~3;
+        streams[name] = { offset: metaOff + offset, size };
+      }
+
+      const stringsStream = streams["#Strings"];
+      const usStream = streams["#US"];
+      const tildeStream = streams["#~"] || streams["#-"];
+
+      const getString = (idx) => {
+        if (!stringsStream) return "";
+        return readCString(bytes, stringsStream.offset + idx);
+      };
+
+      const usStrings = [];
+      if (usStream) {
+        let p = usStream.offset + 1;
+        const end = usStream.offset + usStream.size;
+        while (p < end) {
+          const { val: len, size } = readCompressedUInt(bytes, p);
+          p += size;
+          if (len <= 0 || p + len > end) break;
+          const charCount = Math.floor((len - 1) / 2);
+          let s = "";
+          for (let i = 0; i < charCount; i++) {
+            s += String.fromCharCode(bytes[p + i * 2] | (bytes[p + i * 2 + 1] << 8));
+          }
+          usStrings.push({ offset: p - size, value: s });
+          p += len;
+        }
+      }
+
+      const tables = [];
+      const typeDefs = [];
+      const methodDefs = [];
+      const assemblyRefs = [];
+      const moduleRefs = [];
+
+      if (tildeStream) {
+        const tOff = tildeStream.offset;
+        const heapSizes = bytes[tOff + 6];
+        const strIdxSize = (heapSizes & 1) ? 4 : 2;
+        const guidIdxSize = (heapSizes & 2) ? 4 : 2;
+        const blobIdxSize = (heapSizes & 4) ? 4 : 2;
+        const validLo = u32(dv, tOff + 8);
+        const validHi = u32(dv, tOff + 12);
+        const validMask = (BigInt(validHi) << 32n) | BigInt(validLo);
+
+        let p = tOff + 24;
+        const rowCounts = new Array(64).fill(0);
+        for (let i = 0; i < 64; i++) {
+          if ((validMask & (1n << BigInt(i))) !== 0n) {
+            rowCounts[i] = u32(dv, p);
+            p += 4;
+            tables.push({ id: i, name: TABLE_NAMES[i] || `Table_0x${i.toString(16)}`, rows: rowCounts[i] });
+          }
+        }
+
+        const idxSize = (tableIdx, threshold) => (rowCounts[tableIdx] >= threshold ? 4 : 2);
+        const readIdx = (off, sz) => (sz === 4 ? u32(dv, off) : u16(dv, off));
+
+        const tableOffsets = new Map();
+        const calcRowSize = (t) => {
+          switch (t) {
+            case 0: return 2 + strIdxSize + guidIdxSize * 3; // Module
+            case 1: return idxSize(0, 65536) + strIdxSize * 2; // TypeRef
+            case 2: return 4 + strIdxSize * 2 + idxSize(2, 65536) + idxSize(4, 65536) + idxSize(6, 65536); // TypeDef
+            case 6: return 4 + 2 + 2 + strIdxSize + blobIdxSize + idxSize(8, 65536); // MethodDef
+            case 26: return strIdxSize; // ModuleRef
+            case 35: return 8 + blobIdxSize + strIdxSize * 2 + blobIdxSize; // AssemblyRef
+            default: return null;
+          }
+        };
+
+        let cur = p;
+        for (const tb of tables) {
+          tableOffsets.set(tb.id, cur);
+          const rsz = calcRowSize(tb.id);
+          if (rsz === null) break;
+          cur += rsz * tb.rows;
+        }
+
+        // TypeDef
+        if (tableOffsets.has(2)) {
+          let r = tableOffsets.get(2);
+          const szField = idxSize(4, 65536), szMethod = idxSize(6, 65536);
+          const rowLen = 4 + strIdxSize * 2 + idxSize(2, 65536) + szField + szMethod;
+          for (let i = 0; i < rowCounts[2]; i++) {
+            const flagsVal = u32(dv, r);
+            const name = getString(readIdx(r + 4, strIdxSize));
+            const ns = getString(readIdx(r + 4 + strIdxSize, strIdxSize));
+            const methodList = readIdx(r + 4 + strIdxSize * 2 + idxSize(2, 65536) + szField, szMethod);
+            typeDefs.push({ token: 0x02000001 + i, flags: flagsVal, namespace: ns, name, methodList });
+            r += rowLen;
+          }
+        }
+
+        // MethodDef
+        if (tableOffsets.has(6)) {
+          let r = tableOffsets.get(6);
+          const szParam = idxSize(8, 65536);
+          const rowLen = 4 + 2 + 2 + strIdxSize + blobIdxSize + szParam;
+          for (let i = 0; i < rowCounts[6]; i++) {
+            const rva = u32(dv, r);
+            const implFlags = u16(dv, r + 4);
+            const flagsVal = u16(dv, r + 6);
+            const name = getString(readIdx(r + 8, strIdxSize));
+            const il = disassembleMethod(bytes, rva, sections);
+            methodDefs.push({ token: 0x06000001 + i, rva, implFlags, flags: flagsVal, name, il });
+            r += rowLen;
+          }
+        }
+
+        // ModuleRef
+        if (tableOffsets.has(26)) {
+          let r = tableOffsets.get(26);
+          for (let i = 0; i < rowCounts[26]; i++) {
+            moduleRefs.push({ token: 0x1A000001 + i, name: getString(readIdx(r, strIdxSize)) });
+            r += strIdxSize;
+          }
+        }
+
+        // AssemblyRef
+        if (tableOffsets.has(35)) {
+          let r = tableOffsets.get(35);
+          const rowLen = 8 + blobIdxSize + strIdxSize * 2 + blobIdxSize;
+          for (let i = 0; i < rowCounts[35]; i++) {
+            const major = u16(dv, r), minor = u16(dv, r + 2), build = u16(dv, r + 4), rev = u16(dv, r + 6);
+            const name = getString(readIdx(r + 8 + blobIdxSize, strIdxSize));
+            assemblyRefs.push({ token: 0x23000001 + i, name, version: `${major}.${minor}.${build}.${rev}` });
+            r += rowLen;
+          }
+        }
+      }
+
+      const allStrings = [];
+      if (stringsStream) {
+        let p = stringsStream.offset;
+        const end = stringsStream.offset + stringsStream.size;
+        while (p < end && allStrings.length < 4000) {
+          const s = readCString(bytes, p);
+          if (s.length > 0) allStrings.push({ offset: p - stringsStream.offset, value: s });
+          p += s.length + 1;
+        }
+      }
+
+      return {
+        fileSize: bytes.length,
+        machine: "0x" + machine.toString(16),
+        arch: isPE32Plus ? "PE32+ (x64 / AnyCPU 64-bit)" : "PE32 (x86 / AnyCPU 32-bit)",
+        imageBase: "0x" + imageBase.toString(16),
+        entryRVA: "0x" + entryRVA.toString(16),
+        clrRVA: "0x" + clrRVA.toString(16),
+        clrSize,
+        clrRuntime: `${clr.majorRuntimeVersion}.${clr.minorRuntimeVersion}`,
+        entryPointToken: "0x" + clr.entryPointToken.toString(16),
+        metadataVersion: versionString,
+        streams: Object.keys(streams),
+        sections,
+        tables,
+        typeDefs,
+        methodDefs,
+        assemblyRefs,
+        moduleRefs,
+        allStrings,
+        usStrings
+      };
+    }
+
+    function disassembleMethod(bytes, rva, sections) {
+      if (!rva) return [];
+      const off = rvaToOffset(rva, sections);
+      if (off < 0 || off >= bytes.length) return [];
+      const header = bytes[off];
+      let codeOff = off, codeSize = 0;
+
+      if ((header & 0x3) === 0x2) {
+        codeSize = header >> 2;
+        codeOff = off + 1;
+      } else if ((header & 0x3) === 0x3) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const flagsAndSize = u16(dv, off);
+        const hdrWords = flagsAndSize >> 12;
+        codeSize = u32(dv, off + 4);
+        codeOff = off + hdrWords * 4;
+      } else {
+        return [];
+      }
+
+      const end = Math.min(bytes.length, codeOff + Math.min(codeSize, 256));
+      const lines = [];
+      let p = codeOff;
+      while (p < end) {
+        const ilOff = p - codeOff;
+        const op = bytes[p++];
+        if (op === 0xFE && p < end) {
+          const op2 = bytes[p++];
+          lines.push(`IL_${ilOff.toString(16).padStart(4,"0")}: prefix_fe_${op2.toString(16).padStart(2,"0")}`);
+          continue;
+        }
+        const name = IL_1BYTE[op] || `db_0x${op.toString(16).padStart(2,"0")}`;
+        if (op === 0x28 || op === 0x6F || op === 0x72 || op === 0x73) {
+          if (p + 4 <= end) {
+            const tok = bytes[p] | (bytes[p+1]<<8) | (bytes[p+2]<<16) | (bytes[p+3]<<24);
+            p += 4;
+            lines.push(`IL_${ilOff.toString(16).padStart(4,"0")}: ${name} 0x${(tok>>>0).toString(16).padStart(8,"0")}`);
+            continue;
+          }
+        }
+        lines.push(`IL_${ilOff.toString(16).padStart(4,"0")}: ${name}`);
+      }
+      return lines;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    function renderMetaBox(r) {
+      metaBox.innerHTML = `
+        <div><span>Arquitetura</span><span>${escapeHtml(r.arch)}</span></div>
+        <div><span>CLR</span><span>${escapeHtml(r.clrRuntime)}</span></div>
+        <div><span>Metadata</span><span>${escapeHtml(r.metadataVersion)}</span></div>
+        <div><span>EntryToken</span><span>${escapeHtml(r.entryPointToken)}</span></div>
+        <div><span>TypeDef</span><span>${r.typeDefs.length}</span></div>
+        <div><span>MethodDef</span><span>${r.methodDefs.length}</span></div>
+      `;
+    }
+
+    function render() {
+      const r = currentReport;
+      if (!r) return;
+      const q = filterText.trim().toLowerCase();
+
+      if (activeTab === "summary") {
+        viewTitle.textContent = "Resumo PE & CLR";
+        viewStats.textContent = `${r.fileSize} bytes | Streams: ${r.streams.join(", ")}`;
+        viewBody.innerHTML = `
+          <div class="kv" style="margin-bottom:12px">
+            <div><span>ImageBase</span><span>${r.imageBase}</span></div>
+            <div><span>EntryPoint RVA</span><span>${r.entryRVA}</span></div>
+            <div><span>CLR RVA / Size</span><span>${r.clrRVA} / ${r.clrSize}</span></div>
+            <div><span>Streams</span><span>${escapeHtml(r.streams.join(", "))}</span></div>
+          </div>
+          <table>
+            <thead><tr><th>Secção</th><th>VA</th><th>VirtualSize</th><th>RawPtr</th><th>RawSize</th></tr></thead>
+            <tbody>
+              ${r.sections.map(s => `<tr>
+                <td>${escapeHtml(s.name)}</td>
+                <td>0x${s.virtualAddress.toString(16)}</td>
+                <td>${s.virtualSize}</td>
+                <td>0x${s.pointerToRawData.toString(16)}</td>
+                <td>${s.rawSize}</td>
+              </tr>`).join("")}
+            </tbody>
+          </table>`;
+      } else if (activeTab === "types") {
+        const list = r.typeDefs.filter(t => !q || `${t.namespace}.${t.name}`.toLowerCase().includes(q));
+        viewTitle.textContent = "TypeDef (Classes / Structs / Interfaces)";
+        viewStats.textContent = `${list.length} / ${r.typeDefs.length}`;
+        viewBody.innerHTML = `<table>
+          <thead><tr><th>Token</th><th>Namespace</th><th>Nome</th><th>Flags</th></tr></thead>
+          <tbody>${list.map(t => `<tr>
+            <td>0x${t.token.toString(16)}</td>
+            <td>${escapeHtml(t.namespace || "(global)")}</td>
+            <td>${escapeHtml(t.name)}</td>
+            <td>0x${t.flags.toString(16)}</td>
+          </tr>`).join("")}</tbody>
+        </table>`;
+      } else if (activeTab === "methods") {
+        const list = r.methodDefs.filter(m => !q || m.name.toLowerCase().includes(q));
+        viewTitle.textContent = "MethodDef & IL Disassembly";
+        viewStats.textContent = `${list.length} / ${r.methodDefs.length}`;
+        viewBody.innerHTML = `<table>
+          <thead><tr><th>Token</th><th>RVA</th><th>Nome</th><th>IL (amostra)</th></tr></thead>
+          <tbody>${list.slice(0, 300).map(m => `<tr>
+            <td>0x${m.token.toString(16)}</td>
+            <td>0x${m.rva.toString(16)}</td>
+            <td>${escapeHtml(m.name)}</td>
+            <td><pre>${escapeHtml(m.il.join("\n") || "(sem corpo IL / extern)")}</pre></td>
+          </tr>`).join("")}</tbody>
+        </table>`;
+      } else if (activeTab === "refs") {
+        const asm = r.assemblyRefs.filter(a => !q || a.name.toLowerCase().includes(q));
+        const mod = r.moduleRefs.filter(m => !q || m.name.toLowerCase().includes(q));
+        viewTitle.textContent = "AssemblyRef & ModuleRef";
+        viewStats.textContent = `Assemblies: ${asm.length} | Modules: ${mod.length}`;
+        viewBody.innerHTML = `
+          <h3>AssemblyRef</h3>
+          <table><thead><tr><th>Token</th><th>Nome</th><th>Versão</th></tr></thead>
+          <tbody>${asm.map(a => `<tr><td>0x${a.token.toString(16)}</td><td>${escapeHtml(a.name)}</td><td>${escapeHtml(a.version)}</td></tr>`).join("")}</tbody></table>
+          <h3 style="margin-top:16px">ModuleRef</h3>
+          <table><thead><tr><th>Token</th><th>Nome</th></tr></thead>
+          <tbody>${mod.map(m => `<tr><td>0x${m.token.toString(16)}</td><td>${escapeHtml(m.name)}</td></tr>`).join("")}</tbody></table>`;
+      } else if (activeTab === "strings") {
+        const sList = r.allStrings.filter(s => !q || s.value.toLowerCase().includes(q));
+        const uList = r.usStrings.filter(s => !q || s.value.toLowerCase().includes(q));
+        viewTitle.textContent = "Strings (#Strings & #US)";
+        viewStats.textContent = `#Strings: ${sList.length} | #US: ${uList.length}`;
+        viewBody.innerHTML = `
+          <h3>User Strings (#US)</h3>
+          <table><thead><tr><th>Offset</th><th>Valor</th></tr></thead>
+          <tbody>${uList.slice(0, 500).map(s => `<tr><td>0x${s.offset.toString(16)}</td><td>${escapeHtml(s.value)}</td></tr>`).join("")}</tbody></table>
+          <h3 style="margin-top:16px">Metadata Strings (#Strings)</h3>
+          <table><thead><tr><th>Offset</th><th>Valor</th></tr></thead>
+          <tbody>${sList.slice(0, 500).map(s => `<tr><td>0x${s.offset.toString(16)}</td><td>${escapeHtml(s.value)}</td></tr>`).join("")}</tbody></table>`;
+      } else if (activeTab === "tables") {
+        const list = r.tables.filter(t => !q || t.name.toLowerCase().includes(q));
+        viewTitle.textContent = "Tabelas Metadata (#~)";
+        viewStats.textContent = `${list.length} tabelas ativas`;
+        viewBody.innerHTML = `<table>
+          <thead><tr><th>ID</th><th>Tabela</th><th>Linhas</th></tr></thead>
+          <tbody>${list.map(t => `<tr><td>${t.id}</td><td>${escapeHtml(t.name)}</td><td>${t.rows}</td></tr>`).join("")}</tbody>
+        </table>`;
+      }
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeTab = btn.dataset.tab;
+        render();
+      });
+    });
+
+    searchInput.addEventListener("input", e => {
+      filterText = e.target.value;
+      render();
+    });
+
+    document.getElementById("exportBtn").addEventListener("click", () => {
+      if (!currentReport) return;
+      const blob = new Blob([JSON.stringify(currentReport, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "csharp-clr-report.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById("fileInput").addEventListener("change", async e => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        currentReport = parseDotNetExe(bytes);
+        statusEl.textContent = `${f.name} (${bytes.length} bytes)`;
+        renderMetaBox(currentReport);
+        render();
+      } catch (err) {
+        statusEl.textContent = "Erro na leitura";
+        viewBody.innerHTML = `<pre class="err">${escapeHtml(err.message)}</pre>`;
+      }
+    });
+  })();
+  </script>
+</body>
+</html>

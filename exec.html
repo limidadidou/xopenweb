@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C# 5.0 / CIL Executor (HTML)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121926;
+      --panel2: #0e1420;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #8da0bd;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto 1fr; background: var(--bg); color: var(--text); }
+    header {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    button, label.btn {
+      background: #1c273b; color: var(--text); border: 1px solid var(--border);
+      padding: 6px 12px; border-radius: 6px; font-size: 12px; cursor: pointer;
+    }
+    button:hover, label.btn:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    input[type="file"] { display: none; }
+    .status { margin-left: auto; font-size: 12px; color: var(--muted); }
+    main { display: grid; grid-template-columns: 1.3fr 0.7fr; min-height: 0; }
+    .col { display: grid; grid-template-rows: auto 1fr; border-right: 1px solid var(--border); min-height: 0; }
+    .col:last-child { border-right: 0; }
+    .bar {
+      padding: 7px 12px; font-size: 12px; color: var(--muted);
+      background: var(--panel2); border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between;
+    }
+    #console {
+      padding: 12px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+      font-size: 13px; line-height: 1.5; background: #080c13;
+    }
+    #trace { padding: 10px; overflow: auto; font-size: 11px; line-height: 1.45; white-space: pre-wrap; }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <header>
+    <label class="btn primary">Abrir .exe (C# 5.0)<input id="fileInput" type="file" accept=".exe,.dll" /></label>
+    <button id="runBtn">Executar EntryPoint</button>
+    <button id="clearBtn">Limpar</button>
+    <span id="status" class="status">Nenhum .exe carregado</span>
+  </header>
+
+  <main>
+    <div class="col">
+      <div class="bar"><span>Console (BCL / CIL VM)</span><span id="entryInfo">-</span></div>
+      <div id="console"></div>
+    </div>
+    <div class="col">
+      <div class="bar"><span>Metadata &amp; Call Trace</span><span id="stats">0 ops</span></div>
+      <div id="trace"></div>
+    </div>
+  </main>
+
+  <script>
+  (() => {
+    const TABLE_NAMES = [
+      "Module","TypeRef","TypeDef","FieldPtr","Field","MethodPtr","MethodDef",
+      "ParamPtr","Param","InterfaceImpl","MemberRef","Constant","CustomAttribute",
+      "FieldMarshal","DeclSecurity","ClassLayout","FieldLayout","StandAloneSig",
+      "EventMap","EventPtr","Event","PropertyMap","PropertyPtr","Property",
+      "MethodSemantics","MethodImpl","ModuleRef","TypeSpec","ImplMap","FieldRVA",
+      "ENCLog","ENCMap","Assembly","AssemblyProcessor","AssemblyOS","AssemblyRef",
+      "AssemblyRefProcessor","AssemblyRefOS","File","ExportedType","ManifestResource",
+      "NestedClass","GenericParam","MethodSpec","GenericParamConstraint"
+    ];
+
+    const consoleEl = document.getElementById("console");
+    const traceEl = document.getElementById("trace");
+    const statusEl = document.getElementById("status");
+    const entryInfoEl = document.getElementById("entryInfo");
+    const statsEl = document.getElementById("stats");
+
+    let loadedAssembly = null;
+
+    function logConsole(text, cls = "") {
+      const div = document.createElement("div");
+      if (cls) div.className = cls;
+      div.textContent = text;
+      consoleEl.appendChild(div);
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+
+    function logTrace(text) {
+      traceEl.textContent += text + "\n";
+      traceEl.scrollTop = traceEl.scrollHeight;
+    }
+
+    function u16(dv, off) { return dv.getUint16(off, true); }
+    function u32(dv, off) { return dv.getUint32(off, true); }
+    function i8(dv, off) { return dv.getInt8(off); }
+    function i32(dv, off) { return dv.getInt32(off, true); }
+
+    function ascii(bytes, off, len) {
+      let s = "";
+      for (let i = 0; i < len && off + i < bytes.length; i++) {
+        const b = bytes[off + i];
+        if (!b) break;
+        s += String.fromCharCode(b);
+      }
+      return s;
+    }
+
+    function readCString(bytes, off) {
+      if (off < 0 || off >= bytes.length) return "";
+      let end = off;
+      while (end < bytes.length && bytes[end] !== 0) end++;
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(off, end));
+    }
+
+    function readCompressedUInt(bytes, off) {
+      const b0 = bytes[off];
+      if ((b0 & 0x80) === 0) return { val: b0, size: 1 };
+      if ((b0 & 0xC0) === 0x80) return { val: ((b0 & 0x3F) << 8) | bytes[off + 1], size: 2 };
+      return {
+        val: ((b0 & 0x1F) << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3],
+        size: 4
+      };
+    }
+
+    function rvaToOffset(rva, sections) {
+      if (!rva) return -1;
+      for (const s of sections) {
+        const span = Math.max(s.virtualSize, s.rawSize);
+        if (rva >= s.virtualAddress && rva < s.virtualAddress + span) {
+          return s.pointerToRawData + (rva - s.virtualAddress);
+        }
+      }
+      return -1;
+    }
+
+    function parseAssembly(bytes) {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (u16(dv, 0) !== 0x5A4D) throw new Error("Assinatura MZ inválida.");
+      const peOff = u32(dv, 0x3C);
+      if (u32(dv, peOff) !== 0x00004550) throw new Error("Assinatura PE inválida.");
+
+      const numSections = u16(dv, peOff + 6);
+      const optSize = u16(dv, peOff + 20);
+      const optOff = peOff + 24;
+      const magic = u16(dv, optOff);
+      const isPE32Plus = magic === 0x020B;
+      const dataDirOff = optOff + (isPE32Plus ? 112 : 96);
+      const clrRVA = u32(dv, dataDirOff + 14 * 8);
+
+      const secOff = optOff + optSize;
+      const sections = [];
+      for (let i = 0; i < numSections; i++) {
+        const o = secOff + i * 40;
+        sections.push({
+          name: ascii(bytes, o, 8),
+          virtualSize: u32(dv, o + 8),
+          virtualAddress: u32(dv, o + 12),
+          rawSize: u32(dv, o + 16),
+          pointerToRawData: u32(dv, o + 20)
+        });
+      }
+
+      if (!clrRVA) throw new Error("Ficheiro não contém cabeçalho CLR/.NET.");
+      const clrOff = rvaToOffset(clrRVA, sections);
+      const entryPointToken = u32(dv, clrOff + 20);
+      const metaRVA = u32(dv, clrOff + 8);
+      const metaOff = rvaToOffset(metaRVA, sections);
+      if (u32(dv, metaOff) !== 0x424A5342) throw new Error("Metadata BSJB inválida.");
+
+      const verLen = u32(dv, metaOff + 12);
+      const metadataVersion = ascii(bytes, metaOff + 16, verLen);
+      let cursor = (metaOff + 16 + verLen + 3) & ~3;
+      const streamCount = u16(dv, cursor + 2);
+      cursor += 4;
+
+      const streams = {};
+      for (let i = 0; i < streamCount; i++) {
+        const offset = u32(dv, cursor);
+        const size = u32(dv, cursor + 4);
+        cursor += 8;
+        const name = readCString(bytes, cursor);
+        cursor = (cursor + name.length + 1 + 3) & ~3;
+        streams[name] = { offset: metaOff + offset, size };
+      }
+
+      const stringsStream = streams["#Strings"];
+      const usStream = streams["#US"];
+      const tildeStream = streams["#~"] || streams["#-"];
+
+      const getString = (idx) => stringsStream ? readCString(bytes, stringsStream.offset + idx) : "";
+
+      const getUserString = (heapIdx) => {
+        if (!usStream || heapIdx <= 0) return "";
+        const off = usStream.offset + heapIdx;
+        if (off >= usStream.offset + usStream.size) return "";
+        const { val: len, size } = readCompressedUInt(bytes, off);
+        const start = off + size;
+        const charCount = Math.max(0, Math.floor((len - 1) / 2));
+        let s = "";
+        for (let i = 0; i < charCount; i++) {
+          s += String.fromCharCode(bytes[start + i * 2] | (bytes[start + i * 2 + 1] << 8));
+        }
+        return s;
+      };
+
+      const methodsByToken = new Map();
+      const memberRefs = new Map();
+      const typeRefs = new Map();
+
+      if (tildeStream) {
+        const tOff = tildeStream.offset;
+        const heapSizes = bytes[tOff + 6];
+        const strSz = (heapSizes & 1) ? 4 : 2;
+        const guidSz = (heapSizes & 2) ? 4 : 2;
+        const blobSz = (heapSizes & 4) ? 4 : 2;
+        const validMask = (BigInt(u32(dv, tOff + 12)) << 32n) | BigInt(u32(dv, tOff + 8));
+
+        let p = tOff + 24;
+        const rowCounts = new Array(64).fill(0);
+        const activeTables = [];
+        for (let i = 0; i < 64; i++) {
+          if ((validMask & (1n << BigInt(i))) !== 0n) {
+            rowCounts[i] = u32(dv, p);
+            p += 4;
+            activeTables.push(i);
+          }
+        }
+
+        const idxSize = (t, thr) => (rowCounts[t] >= thr ? 4 : 2);
+        const readIdx = (off, sz) => (sz === 4 ? u32(dv, off) : u16(dv, off));
+        const typeDefOrRefSz = Math.max(idxSize(2, 16384), idxSize(1, 16384), idxSize(27, 16384)) ? 2 : 2;
+        const memberRefParentSz = 2;
+        const resolutionScopeSz = 2;
+
+        const rowSize = (t) => {
+          switch (t) {
+            case 0: return 2 + strSz + guidSz * 3;
+            case 1: return resolutionScopeSz + strSz * 2;
+            case 2: return 4 + strSz * 2 + typeDefOrRefSz + idxSize(4, 65536) + idxSize(6, 65536);
+            case 6: return 4 + 2 + 2 + strSz + blobSz + idxSize(8, 65536);
+            case 10: return memberRefParentSz + strSz + blobSz;
+            case 35: return 8 + blobSz + strSz * 2 + blobSz;
+            default: return null;
+          }
+        };
+
+        const tableOffsets = new Map();
+        let cur = p;
+        for (const t of activeTables) {
+          tableOffsets.set(t, cur);
+          const rsz = rowSize(t);
+          if (rsz === null) break;
+          cur += rsz * rowCounts[t];
+        }
+
+        if (tableOffsets.has(1)) {
+          let r = tableOffsets.get(1);
+          const rsz = rowSize(1);
+          for (let i = 0; i < rowCounts[1]; i++) {
+            typeRefs.set(0x01000001 + i, {
+              name: getString(readIdx(r + resolutionScopeSz, strSz)),
+              namespace: getString(readIdx(r + resolutionScopeSz + strSz, strSz))
+            });
+            r += rsz;
+          }
+        }
+
+        if (tableOffsets.has(10)) {
+          let r = tableOffsets.get(10);
+          const rsz = rowSize(10);
+          for (let i = 0; i < rowCounts[10]; i++) {
+            const parentCoded = u16(dv, r);
+            const tag = parentCoded & 7;
+            const rid = parentCoded >> 3;
+            const parentToken = tag === 1 ? (0x01000000 | rid) : tag === 2 ? (0x02000000 | rid) : 0;
+            memberRefs.set(0x0A000001 + i, {
+              parentToken,
+              name: getString(readIdx(r + memberRefParentSz, strSz))
+            });
+            r += rsz;
+          }
+        }
+
+        if (tableOffsets.has(6)) {
+          let r = tableOffsets.get(6);
+          const rsz = rowSize(6);
+          for (let i = 0; i < rowCounts[6]; i++) {
+            const token = 0x06000001 + i;
+            methodsByToken.set(token, {
+              token,
+              rva: u32(dv, r),
+              name: getString(readIdx(r + 8, strSz))
+            });
+            r += rsz;
+          }
+        }
+      }
+
+      return {
+        bytes, dv, sections, metadataVersion, entryPointToken,
+        methodsByToken, memberRefs, typeRefs, getUserString,
+        tableCount: TABLE_NAMES.length
+      };
+    }
+
+    function decodeMethodBody(asm, method) {
+      const off = rvaToOffset(method.rva, asm.sections);
+      if (off < 0 || off >= asm.bytes.length) throw new Error(`RVA inválido para ${method.name}: 0x${method.rva.toString(16)}`);
+      const hdr = asm.bytes[off];
+      if ((hdr & 0x3) === 0x2) {
+        const size = hdr >> 2;
+        return { maxStack: 8, locals: [], code: asm.bytes.subarray(off + 1, off + 1 + size) };
+      }
+      if ((hdr & 0x3) === 0x3) {
+        const flags = u16(asm.dv, off);
+        const hdrWords = flags >> 12;
+        const maxStack = u16(asm.dv, off + 2);
+        const codeSize = u32(asm.dv, off + 4);
+        const codeStart = off + hdrWords * 4;
+        return { maxStack, locals: [], code: asm.bytes.subarray(codeStart, codeStart + codeSize) };
+      }
+      throw new Error(`Cabeçalho IL não suportado em ${method.name}: 0x${hdr.toString(16)}`);
+    }
+
+    class CilVM {
+      constructor(asm) {
+        this.asm = asm;
+        this.ops = 0;
+      }
+
+      resolveCallTarget(token) {
+        const mref = this.asm.memberRefs.get(token);
+        if (mref) {
+          const tref = this.asm.typeRefs.get(mref.parentToken);
+          const fullType = tref ? `${tref.namespace ? tref.namespace + "." : ""}${tref.name}` : "";
+          return `${fullType}.${mref.name}`;
+        }
+        const mdef = this.asm.methodsByToken.get(token);
+        return mdef ? mdef.name : `token_0x${token.toString(16)}`;
+      }
+
+      invokeBCL(target, args) {
+        if (target === "System.Console.WriteLine" || target === "System.Console.Write") {
+          const val = args.length ? String(args[args.length - 1] ?? "") : "";
+          logConsole(val, "ok");
+          return null;
+        }
+        if (target === "System.String.Concat") {
+          return args.map(a => String(a ?? "")).join("");
+        }
+        logTrace(`[BCL-STUB] ${target}(${args.map(a => JSON.stringify(a)).join(", ")})`);
+        return null;
+      }
+
+      executeMethod(method, args = []) {
+        const body = decodeMethodBody(this.asm, method);
+        const code = body.code;
+        const stack = [];
+        const locals = new Array(16).fill(0);
+        let ip = 0;
+
+        logTrace(`-> ${method.name} (0x${method.token.toString(16)}, ${code.length} bytes)`);
+
+        while (ip < code.length) {
+          if (++this.ops > 500000) throw new Error("Limite de instruções CIL atingido.");
+          const op = code[ip++];
+
+          if (op === 0x00) continue; // nop
+          if (op === 0x02) { stack.push(args[0] ?? 0); continue; } // ldarg.0
+          if (op === 0x03) { stack.push(args[1] ?? 0); continue; } // ldarg.1
+          if (op === 0x06) { stack.push(locals[0]); continue; } // ldloc.0
+          if (op === 0x07) { stack.push(locals[1]); continue; } // ldloc.1
+          if (op === 0x0A) { locals[0] = stack.pop(); continue; } // stloc.0
+          if (op === 0x0B) { locals[1] = stack.pop(); continue; } // stloc.1
+          if (op === 0x14) { stack.push(null); continue; } // ldnull
+          if (op === 0x15) { stack.push(-1); continue; } // ldc.i4.m1
+          if (op >= 0x16 && op <= 0x1E) { stack.push(op - 0x16); continue; } // ldc.i4.0..8
+          if (op === 0x1F) { stack.push(new DataView(code.buffer, code.byteOffset + ip, 1).getInt8(0)); ip += 1; continue; } // ldc.i4.s
+          if (op === 0x20) { stack.push(new DataView(code.buffer, code.byteOffset + ip, 4).getInt32(0, true)); ip += 4; continue; } // ldc.i4
+          if (op === 0x25) { stack.push(stack[stack.length - 1]); continue; } // dup
+          if (op === 0x26) { stack.pop(); continue; } // pop
+          if (op === 0x2A) { return stack.pop() ?? null; } // ret
+
+          if (op === 0x2B) { // br
+            const rel = new DataView(code.buffer, code.byteOffset + ip, 4).getInt32(0, true);
+            ip += 4 + rel;
+            continue;
+          }
+          if (op === 0x2C) { // brfalse
+            const rel = new DataView(code.buffer, code.byteOffset + ip, 4).getInt32(0, true);
+            ip += 4;
+            const v = stack.pop();
+            if (!v) ip += rel;
+            continue;
+          }
+          if (op === 0x2D) { // brtrue
+            const rel = new DataView(code.buffer, code.byteOffset + ip, 4).getInt32(0, true);
+            ip += 4;
+            const v = stack.pop();
+            if (v) ip += rel;
+            continue;
+          }
+          if (op === 0x38) { // br.s
+            const rel = new DataView(code.buffer, code.byteOffset + ip, 1).getInt8(0);
+            ip += 1 + rel;
+            continue;
+          }
+          if (op === 0x39) { // brfalse.s
+            const rel = new DataView(code.buffer, code.byteOffset + ip, 1).getInt8(0);
+            ip += 1;
+            if (!stack.pop()) ip += rel;
+            continue;
+          }
+          if (op === 0x3A) { // brtrue.s
+            const rel = new DataView(code.buffer, code.byteOffset + ip, 1).getInt8(0);
+            ip += 1;
+            if (stack.pop()) ip += rel;
+            continue;
+          }
+
+          if (op === 0x58) { const b = stack.pop(), a = stack.pop(); stack.push((a | 0) + (b | 0)); continue; } // add
+          if (op === 0x59) { const b = stack.pop(), a = stack.pop(); stack.push((a | 0) - (b | 0)); continue; } // sub
+          if (op === 0x5A) { const b = stack.pop(), a = stack.pop(); stack.push((a | 0) * (b | 0)); continue; } // mul
+          if (op === 0x5B) { const b = stack.pop(), a = stack.pop(); stack.push(((a | 0) / (b | 0)) | 0); continue; } // div
+
+          if (op === 0x72) { // ldstr
+            const token = new DataView(code.buffer, code.byteOffset + ip, 4).getUint32(0, true);
+            ip += 4;
+            stack.push(this.asm.getUserString(token & 0x00FFFFFF));
+            continue;
+          }
+
+          if (op === 0x28 || op === 0x6F || op === 0x73) { // call / callvirt / newobj
+            const token = new DataView(code.buffer, code.byteOffset + ip, 4).getUint32(0, true);
+            ip += 4;
+            const target = this.resolveCallTarget(token);
+            const localMethod = this.asm.methodsByToken.get(token);
+            if (localMethod && localMethod.rva) {
+              const retVal = this.executeMethod(localMethod, []);
+              if (retVal !== null) stack.push(retVal);
+            } else {
+              const arg = stack.length ? [stack.pop()] : [];
+              const retVal = this.invokeBCL(target, arg);
+              if (retVal !== null) stack.push(retVal);
+            }
+            continue;
+          }
+
+          throw new Error(`Opcode CIL não implementado: 0x${op.toString(16).padStart(2, "0")} em ${method.name}`);
+        }
+        return null;
+      }
+    }
+
+    function runLoaded() {
+      if (!loadedAssembly) return;
+      traceEl.textContent = "";
+      const entry = loadedAssembly.methodsByToken.get(loadedAssembly.entryPointToken);
+      if (!entry) {
+        logConsole(`EntryPointToken 0x${loadedAssembly.entryPointToken.toString(16)} não encontrado em MethodDef.`, "err");
+        return;
+      }
+      const vm = new CilVM(loadedAssembly);
+      try {
+        const result = vm.executeMethod(entry, []);
+        statsEl.textContent = `${vm.ops} ops`;
+        if (result !== null) logConsole(`Retorno: ${result}`, "warn");
+      } catch (err) {
+        logConsole(`Erro de execução CIL: ${err.message}`, "err");
+      }
+    }
+
+    document.getElementById("fileInput").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      consoleEl.innerHTML = "";
+      traceEl.textContent = "";
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        loadedAssembly = parseAssembly(bytes);
+        statusEl.textContent = `${f.name} (CLR ${loadedAssembly.metadataVersion})`;
+        entryInfoEl.textContent = `EntryToken 0x${loadedAssembly.entryPointToken.toString(16)}`;
+        runLoaded();
+      } catch (err) {
+        loadedAssembly = null;
+        statusEl.textContent = "Erro ao carregar";
+        logConsole(err.message, "err");
+      }
+    });
+
+    document.getElementById("runBtn").addEventListener("click", runLoaded);
+    document.getElementById("clearBtn").addEventListener("click", () => {
+      consoleEl.innerHTML = "";
+      traceEl.textContent = "";
+    });
+  })();
+  </script>
+</body>
+</html>
